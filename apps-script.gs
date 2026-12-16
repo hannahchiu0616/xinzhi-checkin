@@ -1,23 +1,25 @@
 // 打卡網站後端（多群組）
 // 每個群組一份自己的試算表（自動建立在擁有者的 Google 雲端硬碟），網站用 ?g=群組代碼 分開
 // 安裝／更新：Apps Script 貼上這整段 → 存檔 → 部署 → 管理部署作業 → 鉛筆 → 版本選「新版本」→ 部署（網址不變）
-// 第一次：上方函式選 setupXinzhi → 執行（把心之使者的資料搬進新的群組）
 
 const SITE = "https://hannahchiu0616.github.io/xinzhi-checkin/";
 const TABS = {
   "設定": ["項目", "值"],
   "成員": ["名字", "加入日期", "結束日期"],
-  "回報": ["時間戳記", "姓名", "日期", "狀態"],
-  "免除": ["名字", "第一天", "最後一天"],
+  "回報": ["時間戳記", "姓名", "日期", "狀態", "項目"],   // 項目：任務名稱有好幾項（用「、」隔開）時，回報的是哪一項
+  "免除": ["名字", "第一天", "最後一天", "原因"],   // 原因只有管理員看得到
   "退出休息": ["名字", "不計算開始日", "回歸日期", "原因"],
   "手算調整": ["名字", "月份", "金額"],
   "管理員": ["Email"],
   "修改紀錄": ["時間", "Email", "動作", "內容"],
+  "回報封存": ["時間戳記", "姓名", "日期", "狀態", "項目"],   // 超過保留月數的舊回報搬來這裡（網站不讀）
+  "繳費": ["名字", "月份", "繳交日期", "記錄的管理員"],   // 本月結算的「繳交」欄：管理員勾已繳
+  "繳費申報": ["時間", "名字", "月份"],   // 成員自己按「我已繳費」，等管理員確認
 };
-const PUBLIC_TABS = ["成員", "回報", "免除", "退出休息", "手算調整"];   // 大家都看得到（管理員、修改紀錄不公開）
+const PUBLIC_TABS = ["成員", "回報", "免除", "退出休息", "手算調整", "繳費", "繳費申報"];   // 大家都看得到（管理員、修改紀錄不公開）
 const EDIT_TABS = ["成員", "免除", "退出休息", "手算調整", "管理員"];   // 管理頁可以整份修改的分頁
 const SETTING_KEYS = ["名稱", "副標題", "任務名稱", "罰款名稱", "開始計算日", "每次罰款", "每月免死次數", "免死從",
-  "切換時間", "免除名稱", "免除提前天數", "保留月數", "規則說明"];
+  "切換時間", "免除名稱", "免除提前天數", "保留月數", "規則說明", "每月定課"];   // 每月定課：一行一項「名稱|每月幾號前|罰款」
 
 /* ---------- 共用 ---------- */
 const props = () => PropertiesService.getScriptProperties();
@@ -40,10 +42,16 @@ function book(g) {
 function tab(ss, name) {
   let sh = ss.getSheetByName(name);
   if (!sh) {
-    sh = ss.insertSheet(name);
+    // 兩個人同時第一次用到這個分頁時，另一邊可能剛好已經建好：那就直接用建好的
+    try { sh = ss.insertSheet(name); } catch (e) { sh = ss.getSheetByName(name); if (!sh) throw e; return sh; }
     sh.getRange(1, 1, sh.getMaxRows(), Math.min(sh.getMaxColumns(), 10)).setNumberFormat("@");
     sh.getRange(1, 1, 1, TABS[name].length).setValues([TABS[name]]).setFontWeight("bold");
     sh.setFrozenRows(1);
+  } else if (!cache().get("hdr:" + ss.getId() + name)) {
+    // 之後新增的欄位（例如請假原因）補上標題
+    const w = TABS[name].length;
+    if (!sh.getRange(1, w).getDisplayValue()) sh.getRange(1, 1, 1, w).setValues([TABS[name]]).setFontWeight("bold");
+    cache().put("hdr:" + ss.getId() + name, "1", 21600);
   }
   return sh;
 }
@@ -68,7 +76,8 @@ function settingsOf(ss) { const o = {}; rows(ss, "設定").forEach(([k, v]) => {
 function log(ss, email, action, detail) { append(ss, "修改紀錄", [[now(), email, action, String(detail || "").slice(0, 500)]]); }
 function out(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
 
-// 資料保留：只留最近 N 個月（含這個月）的回報，空白或 0＝全部保留；回傳刪掉幾筆
+// 資料保留：「回報」只留最近 N 個月（含這個月），更早的先搬到「回報封存」分頁再刪（網站不讀封存，所以不會變慢）
+// 空白或 0＝全部留在「回報」；回傳搬走幾筆
 function prune(ss) {
   const n = parseInt(settingsOf(ss)["保留月數"], 10);
   if (!n || n < 1) return 0;
@@ -79,8 +88,17 @@ function prune(ss) {
   const all = rows(ss, "回報");
   const keep = all.filter(r => (ym(r[2]) || ym(r[0])) >= keepFrom);
   if (keep.length === all.length) return 0;
+  append(ss, "回報封存", all.filter(r => keep.indexOf(r) < 0));   // 先存副本，存成功才刪
   setRows(ss, "回報", keep);
   return all.length - keep.length;
+}
+
+// 打卡項目：設定的「任務名稱」用「、」隔開就是好幾項，再加上每月定課的名稱
+function itemsOf(ss) {
+  const s = settingsOf(ss);
+  const daily = String(s["任務名稱"] || "任務").split(/[、,，\/]+/).map(x => x.trim()).filter(Boolean);
+  const monthly = String(s["每月定課"] || "").split(/\n/).map(l => l.split("|")[0].trim()).filter(Boolean);
+  return daily.concat(monthly);
 }
 
 function ensureMember(ss, name, date) {
@@ -93,7 +111,7 @@ function doGet(e) {
     const g = String(e.parameter.g || "");
     const ss = book(g);
     const data = { ok: true, settings: settingsOf(ss) };
-    for (const t of PUBLIC_TABS) data[t] = rows(ss, t);
+    for (const t of PUBLIC_TABS) data[t] = t === "免除" ? rows(ss, t).map(r => r.slice(0, 3)) : rows(ss, t);   // 請假原因不公開
     return out(data);
   } catch (err) {
     return out({ ok: false, error: err.message || String(err) });
@@ -111,7 +129,7 @@ function doPost(e) {
       if (!lock.tryLock(25000)) throw new Error("現在太多人同時送出，請再按一次");
       locked = true;
     }
-    p.g = p.g || "xinzhi";   // 舊版網頁沒帶群組代碼
+    p.g = p.g || "xinzhi";   // 網址沒帶群組代碼＝心之使者
     const fn = ACTIONS[p.action || (p.type === "class" ? "class" : "report")];
     if (!fn) throw new Error("不支援的動作");
     return out(Object.assign({ ok: true }, fn(p) || {}));
@@ -152,18 +170,23 @@ const ACTIONS = {
   report(p) {
     const ss = book(p.g), name = cleanName(p.name), date = day(p.date);
     if (!name || !date) throw new Error("名字或日期不完整");
-    const ts = now();
-    append(ss, "回報", [[ts, name, date, "已完成"]]);
+    const ts = now(), list = itemsOf(ss);
+    // 好幾個項目：勾了哪幾項就各存一筆
+    const picked = list.length > 1 ? list.filter(it => (p.items || []).indexOf(it) >= 0) : [""];
+    if (!picked.length) throw new Error("請選完成了哪幾項");
+    append(ss, "回報", picked.map(it => [ts, name, date, "已完成", it]));
     ensureMember(ss, name, date);
     // 每天第一次有人回報時，順便清掉超過保留月數的舊回報
     if (!cache().get("pruned:" + p.g)) { cache().put("pruned:" + p.g, "1", 86400); prune(ss); }
     return { ts };
   },
-  // 大堂課回報（大家都可以）
+  // 請假回報（大家都可以）：從幾號到幾號＋原因
   class(p) {
     const ss = book(p.g), name = cleanName(p.name), from = day(p.from), to = day(p.to);
+    const reason = String(p.reason || "").trim().replace(/[\t\n]/g, " ").slice(0, 100);
     if (!name || !from || !to || to < from) throw new Error("請確認日期");
-    append(ss, "免除", [[name, from, to]]);
+    if (!reason) throw new Error("請寫原因");
+    append(ss, "免除", [[name, from, to, reason]]);
     return {};
   },
 
@@ -215,7 +238,8 @@ const ACTIONS = {
   // 管理頁需要的資料（管理員名單、修改紀錄）
   adminData(p) {
     const { ss, email } = auth(p);
-    return { email, admins: rows(ss, "管理員").map(r => r[0]), log: rows(ss, "修改紀錄").slice(-200).reverse() };
+    return { email, admins: rows(ss, "管理員").map(r => r[0]), log: rows(ss, "修改紀錄").slice(-200).reverse(), ex: rows(ss, "免除"),
+      sheet: ss.getUrl() };   // 管理頁「打開試算表」連結（要有試算表的共用權限才打得開）
   },
   saveSettings(p) {
     const { ss, email } = auth(p);
@@ -225,7 +249,7 @@ const ACTIONS = {
     const changed = keys.filter(k => k in s && String(s[k]) !== String(old[k] || ""));
     log(ss, email, "修改設定", changed.map(k => `${k}：${old[k] || "（空）"} → ${s[k] || "（空）"}`).join("；") || "沒有變更");
     const n = prune(ss);
-    if (n) log(ss, email, "清除舊資料", `刪掉 ${n} 筆超過保留月數的回報`);
+    if (n) log(ss, email, "封存舊資料", `${n} 筆超過保留月數的回報搬到「回報封存」分頁`);
     return {};
   },
   saveTab(p) {
@@ -240,9 +264,9 @@ const ACTIONS = {
     const { ss, email } = auth(p);
     const sh = tab(ss, "回報"), vals = sh.getDataRange().getDisplayValues();
     for (let i = vals.length - 1; i >= 1; i--) {
-      if (vals[i][0] === p.ts && vals[i][1] === p.name && vals[i][2] === (p.date || "")) {
+      if (vals[i][0] === p.ts && vals[i][1] === p.name && vals[i][2] === (p.date || "") && String(vals[i][4] || "") === String(p.item || "")) {
         sh.deleteRow(i + 1);
-        log(ss, email, "刪除回報", `${p.name} ${p.date || p.ts}`);
+        log(ss, email, "刪除回報", `${p.name} ${p.date || p.ts}${p.item ? " " + p.item : ""}`);
         return {};
       }
     }
@@ -252,9 +276,36 @@ const ACTIONS = {
     const { ss, email } = auth(p);
     const name = cleanName(p.name), date = day(p.date);
     if (!name || !date) throw new Error("名字或日期不完整");
-    append(ss, "回報", [[now(), name, date, "補登"]]);
+    const list = itemsOf(ss), item = list.length > 1 ? String(p.item || "") : "";
+    if (list.length > 1 && list.indexOf(item) < 0) throw new Error("請選要補登哪一項");
+    append(ss, "回報", [[now(), name, date, "補登", item]]);
     ensureMember(ss, name, date);
-    log(ss, email, "補登回報", `${name} ${date}`);
+    log(ss, email, "補登回報", `${name} ${date}${item ? " " + item : ""}`);
+    return {};
+  },
+  // 成員自己按「我已繳費」（大家都可以）：先記成確認中，管理員在繳款回報確認
+  claimPaid(p) {
+    const ss = book(p.g), name = cleanName(p.name);
+    const months = (p.months || []).map(String).filter(m => /^\d{4}-\d{2}$/.test(m)).slice(0, 24);
+    if (!name || !months.length) throw new Error("名字或月份不完整");
+    if (!rows(ss, "成員").some(r => r[0] === name)) throw new Error("找不到這個名字");
+    const had = rows(ss, "繳費申報"), paid = rows(ss, "繳費");
+    const add = months.filter(m => !had.some(r => r[1] === name && r[2] === m) && !paid.some(r => r[0] === name && r[1] === m));
+    append(ss, "繳費申報", add.map(m => [now(), name, m]));
+    return {};
+  },
+  // 本月結算：管理員勾「已繳」／取消
+  setPaid(p) {
+    const { ss, email } = auth(p);
+    const name = cleanName(p.name), month = String(p.month || "");
+    if (!name || !/^\d{4}-\d{2}$/.test(month)) throw new Error("名字或月份不完整");
+    const keep = rows(ss, "繳費").filter(r => !(r[0] === name && r[1] === month));
+    if (p.paid) keep.push([name, month, today(), email]);
+    setRows(ss, "繳費", keep);
+    // 管理員確認（或取消）後，這個月的「我已繳費」申報就清掉
+    const cl = rows(ss, "繳費申報"), keepCl = cl.filter(r => !(r[1] === name && r[2] === month));
+    if (keepCl.length !== cl.length) setRows(ss, "繳費申報", keepCl);
+    log(ss, email, p.paid ? "記錄已繳" : "取消已繳", `${name} ${month}`);
     return {};
   },
 
@@ -295,67 +346,6 @@ function newBook(name, settings, admins) {
   setRows(ss, "設定", SETTING_KEYS.map(k => [k, settings[k] == null ? "" : settings[k]]));
   setRows(ss, "管理員", admins.map(a => [a]));
   return ss;
-}
-
-/* ---------- 一次性：把心之使者搬進新的群組（在 Apps Script 編輯器裡選這個函式按「執行」） ---------- */
-function setupXinzhi() {
-  const gs = groups();
-  if (gs.xinzhi) throw new Error("心之使者已經建立過了：" + SITE + "?g=xinzhi");
-  const legacy = SpreadsheetApp.getActive();
-  const read = name => {
-    const sh = legacy.getSheetByName(name);
-    if (!sh) return { h: [], rows: [] };
-    const v = sh.getDataRange().getDisplayValues();
-    return { h: v[0].map(x => String(x).trim()), rows: v.slice(1).filter(r => String(r[0]).trim()) };
-  };
-  const pick = (t, names) => t.rows.map(r => names.map(n => { const i = t.h.findIndex(x => x.indexOf(n) >= 0); return i < 0 ? "" : r[i]; }));
-
-  const rule = read("規則"), col = n => { const i = rule.h.findIndex(x => x.indexOf(n) >= 0); return i < 0 ? "" : (rule.rows[0] || [])[i] || ""; };
-  const ss = newBook("心之使者打卡", {
-    "名稱": "心之使者打卡", "副標題": "觀心書每日回報狀況與功德金結算", "任務名稱": "觀心書", "罰款名稱": "功德金",
-    "開始計算日": col("開始計算日") || "2026/6/1", "每次罰款": col("罰款") || "50", "每月免死次數": col("免死次數") || "4",
-    "免死從": col("免死從") || "2026-10", "切換時間": "12:00", "免除名稱": "大堂課", "免除提前天數": "1",
-    "規則說明": [
-      "每日寫觀心書，沒寫一篇罰 50 元功德金",
-      "計算時間為當日中午 12 點至隔日中午 12 點",
-      "隔天中午 12 點前 po 出並在網站回報；沒回報視同沒寫",
-      "每人每月有 4 次免死金牌，第 5 次缺交起才罰款；一個月收一次功德金",
-      "有上大堂課的新生、複訓學長有 5 天免死金牌（上課前一天到上課最後一天）",
-    ].join("\n"),
-  }, [owner()]);
-
-  setRows(ss, "成員", [
-    ["汎汎"], ["文鴻"], ["勇達"], ["Amber"], ["俊宇"], ["季晴"], ["美琪"], ["克強"], ["千千"], ["宇熙"], ["育凱"], ["Mina"],
-    ["有紳"], ["采玲"], ["享諺"], ["賜銘"], ["士軒"], ["家瑋"], ["靖貽"], ["昱愷"], ["奕昌", "2026/7/20"], ["欣潔"], ["婕綵"],
-    ["承霖", "", "2026/10/27"], ["韋甄", "2026/9/20"], ["姿妤"],
-  ]);
-  setRows(ss, "免除", pick(read("大堂課免死"), ["名字", "第一天", "最後一天"]));
-  setRows(ss, "退出休息", pick(read("成員"), ["成員", "不計算開始", "回歸", "原因"]));
-  setRows(ss, "手算調整", pick(read("手算調整"), ["名字", "月份", "金額"]));
-
-  // 舊 Google 表單的紀錄（到 11/3）＋網站回報
-  const csv = Utilities.parseCsv(UrlFetchApp.fetch(SITE + "history-xinzhi.csv").getContentText("UTF-8"));
-  const hist = csv.slice(1).filter(r => r[0] && r[1]).map(r => [r[0], r[1], "", ""]);
-  const web = pick(read("回報"), ["時間戳記", "姓名", "日期", "狀態"]);
-  setRows(ss, "回報", hist.concat(web));
-
-  gs.xinzhi = { name: "心之使者打卡", sheetId: ss.getId(), created: today() };
-  saveGroups(gs);
-  log(ss, owner(), "建立群組", `從舊資料搬過來：回報 ${hist.length + web.length} 筆`);
-  Logger.log("完成！網址：" + SITE + "?g=xinzhi");
-  Logger.log("資料試算表：" + ss.getUrl());
-}
-
-/* ---------- 一次性：補上心之使者以前手算的金額（舊網站寫在網頁程式裡，沒在試算表） ---------- */
-function fixXinzhiOverrides() {
-  const ss = book("xinzhi");
-  setRows(ss, "手算調整", [
-    ["勇達", "2026-06", "200"],
-    ["韋甄", "2026-07", "400"], ["克強", "2026-07", "450"], ["宇熙", "2026-07", "100"], ["婕綵", "2026-07", "100"],
-    ["士軒", "2026-08", "250"], ["韋甄", "2026-08", "50"],
-  ]);
-  log(ss, owner(), "修改手算調整", "補上以前手算的 7 筆金額");
-  Logger.log("完成！手算調整 7 筆");
 }
 
 /* ---------- 開啟寄信權限：在編輯器選這個函式按「執行」，Google 會問寄信權限，按允許 ---------- */
